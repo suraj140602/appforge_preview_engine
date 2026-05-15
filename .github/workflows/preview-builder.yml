@@ -32,7 +32,7 @@ jobs:
           # 2. Extract code to a separate widget file, NOT main.dart
           jq -r '.[0].dart_code' response.json > lib/widget.dart
           
-          # 3. Magically scan the file to find the name of the main class (e.g., OnboardingPage)
+          # 3. Magically scan the file to find the name of the main class
           CLASS_NAME=$(grep -m 1 -oE 'class [a-zA-Z0-9_]+ extends' lib/widget.dart | awk '{print $2}')
           echo "Found widget class: $CLASS_NAME"
           
@@ -48,7 +48,7 @@ jobs:
               home: const Scaffold(
                 backgroundColor: Colors.black,
                 body: SafeArea(
-                  child: \$CLASS_NAME(),
+                  child: ${CLASS_NAME}(),
                 ),
               ),
             ));
