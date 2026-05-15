@@ -12,7 +12,7 @@ jobs:
   build_and_deploy:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # Needed to publish the website
+      contents: write
 
     steps:
       - name: Checkout Code
@@ -24,15 +24,36 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
           ASSET_ID: ${{ github.event.inputs.asset_id }}
         run: |
-          # 1. Fetch the data and save it DIRECTLY to a json file to prevent wildcard injection
+          # 1. Fetch data safely
           curl -s -X GET "${SUPABASE_URL}/rest/v1/marketplace_items?select=dart_code&id=eq.${ASSET_ID}" \
             -H "apikey: ${SUPABASE_KEY}" \
             -H "Authorization: Bearer ${SUPABASE_KEY}" > response.json
           
-          # 2. Extract the code cleanly using jq and save to main.dart
-          jq -r '.[0].dart_code' response.json > lib/main.dart
+          # 2. Extract code to a separate widget file, NOT main.dart
+          jq -r '.[0].dart_code' response.json > lib/widget.dart
           
-         
+          # 3. Magically scan the file to find the name of the main class (e.g., OnboardingPage)
+          CLASS_NAME=$(grep -m 1 -oE 'class [a-zA-Z0-9_]+ extends' lib/widget.dart | awk '{print $2}')
+          echo "Found widget class: $CLASS_NAME"
+          
+          # 4. Generate a brand new main.dart file to wrap and launch the widget
+          cat <<EOF > lib/main.dart
+          import 'package:flutter/material.dart';
+          import 'widget.dart';
+
+          void main() {
+            runApp(MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData(useMaterial3: true),
+              home: const Scaffold(
+                backgroundColor: Colors.black,
+                body: SafeArea(
+                  child: \$CLASS_NAME(),
+                ),
+              ),
+            ));
+          }
+          EOF
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -45,7 +66,6 @@ jobs:
       - name: Build Flutter Web
         # Compiles the app specifically for this asset's sub-folder URL
         run: flutter build web --release --base-href "/appforge_preview_engine/${{ github.event.inputs.asset_id }}/"
-
 
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v3
