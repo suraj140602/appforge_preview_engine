@@ -24,16 +24,15 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
           ASSET_ID: ${{ github.event.inputs.asset_id }}
         run: |
-          # Fetch the dart_code from Supabase using their REST API
-          RESPONSE=$(curl -s -X GET "${SUPABASE_URL}/rest/v1/marketplace_items?select=dart_code&id=eq.${ASSET_ID}" \
+          # 1. Fetch the data and save it DIRECTLY to a json file to prevent wildcard injection
+          curl -s -X GET "${SUPABASE_URL}/rest/v1/marketplace_items?select=dart_code&id=eq.${ASSET_ID}" \
             -H "apikey: ${SUPABASE_KEY}" \
-            -H "Authorization: Bearer ${SUPABASE_KEY}")
+            -H "Authorization: Bearer ${SUPABASE_KEY}" > response.json
           
-          # Extract the code using jq
-          RAW_CODE=$(echo $RESPONSE | jq -r '.[0].dart_code')
+          # 2. Extract the code cleanly using jq and save to main.dart
+          jq -r '.[0].dart_code' response.json > lib/main.dart
           
-          # Overwrite the template's main.dart with the new code
-          echo "$RAW_CODE" > lib/main.dart
+         
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
