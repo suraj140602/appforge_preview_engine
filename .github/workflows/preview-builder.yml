@@ -1,0 +1,56 @@
+name: Build and Deploy Flutter Preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: 'The Supabase ID of the marketplace item'
+        required: true
+        type: string
+
+jobs:
+  build_and_deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Needed to publish the website
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Fetch Raw Dart Code from Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          ASSET_ID: ${{ github.event.inputs.asset_id }}
+        run: |
+          # Fetch the dart_code from Supabase using their REST API
+          RESPONSE=$(curl -s -X GET "${SUPABASE_URL}/rest/v1/marketplace_items?select=dart_code&id=eq.${ASSET_ID}" \
+            -H "apikey: ${SUPABASE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_KEY}")
+          
+          # Extract the code using jq
+          RAW_CODE=$(echo $RESPONSE | jq -r '.[0].dart_code')
+          
+          # Overwrite the template's main.dart with the new code
+          echo "$RAW_CODE" > lib/main.dart
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Build Flutter Web
+        # Compiles the app specifically for this asset's sub-folder URL
+        run: flutter build web --web-renderer html --release --base-href "/appforge_preview_engine/${{ github.event.inputs.asset_id }}/"
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./build/web
+          # Puts the compiled app in a unique folder based on its Supabase ID!
+          destination_dir: ${{ github.event.inputs.asset_id }}
