@@ -45,7 +45,8 @@ jobs:
 
       - name: Build Flutter Web
         # Compiles the app specifically for this asset's sub-folder URL
-        run: flutter build web --web-renderer html --release --base-href "/appforge_preview_engine/${{ github.event.inputs.asset_id }}/"
+        run: flutter build web --release --base-href "/appforge_preview_engine/${{ github.event.inputs.asset_id }}/"
+
 
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v3
