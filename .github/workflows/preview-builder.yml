@@ -218,6 +218,7 @@ jobs:
           flutter build web \
             --release \
             --base-href "/appforge_preview_engine/${ASSET_ID}/" \
+            --dart-define=FLUTTER_WEB_CANVASKIT_URL=https://unpkg.com/canvaskit-wasm@0.38.0/bin/ \
             --web-renderer canvaskit \
             --no-tree-shake-icons
 
