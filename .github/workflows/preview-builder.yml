@@ -15,6 +15,7 @@ jobs:
     permissions:
       contents: write
 
+
     steps:
       # ─────────────────────────────────────────────
       # STEP 1 — Checkout
@@ -220,16 +221,16 @@ jobs:
             --web-renderer canvaskit \
             --no-tree-shake-icons
 
-      # ─────────────────────────────────────────────
+     # ─────────────────────────────────────────────
       # STEP 11 — Deploy to GitHub Pages
       # ─────────────────────────────────────────────
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v4
         with:
-          github_token: '${{ secrets.GITHUB_TOKEN }}'
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./build/web
-          destination_dir: ${{ env.ASSET_ID }}
-          # Keeps previously deployed previews intact
+          # Change env.ASSET_ID to inputs.asset_id here 👇
+          destination_dir: ${{ inputs.asset_id }}
           keep_files: true
 
       # ─────────────────────────────────────────────
