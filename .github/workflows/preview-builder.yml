@@ -11,66 +11,244 @@ on:
 jobs:
   build_and_deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
 
     steps:
+      # ─────────────────────────────────────────────
+      # STEP 1 — Checkout
+      # ─────────────────────────────────────────────
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      # ─────────────────────────────────────────────
+      # STEP 2 — Sanitize & validate the asset_id
+      #   Prevents path traversal / shell injection
+      #   from untrusted workflow_dispatch input.
+      # ─────────────────────────────────────────────
+      - name: Validate asset_id format
+        run: |
+          ASSET_ID="${{ github.event.inputs.asset_id }}"
+          if [[ ! "$ASSET_ID" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "::error::Invalid asset_id '${ASSET_ID}'. Only alphanumeric, dash, and underscore are allowed."
+            exit 1
+          fi
+          echo "ASSET_ID=${ASSET_ID}" >> "$GITHUB_ENV"
+
+      # ─────────────────────────────────────────────
+      # STEP 3 — Fetch Dart widget code from Supabase
+      # ─────────────────────────────────────────────
       - name: Fetch Raw Dart Code from Supabase
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
-          ASSET_ID: ${{ github.event.inputs.asset_id }}
         run: |
-          # 1. Fetch data safely
-          curl -s -X GET "${SUPABASE_URL}/rest/v1/marketplace_items?select=dart_code&id=eq.${ASSET_ID}" \
+          HTTP_STATUS=$(curl -s -o response.json -w "%{http_code}" \
+            -X GET "${SUPABASE_URL}/rest/v1/marketplace_items?select=dart_code&id=eq.${ASSET_ID}" \
             -H "apikey: ${SUPABASE_KEY}" \
-            -H "Authorization: Bearer ${SUPABASE_KEY}" > response.json
-          
-          # 2. Extract code to a separate widget file, NOT main.dart
-          jq -r '.[0].dart_code' response.json > lib/widget.dart
-          
-          # 3. Magically scan the file to find the name of the main class
-          CLASS_NAME=$(grep -m 1 -oE 'class [a-zA-Z0-9_]+ extends' lib/widget.dart | awk '{print $2}')
-          echo "Found widget class: $CLASS_NAME"
-          
-          # 4. Generate a brand new main.dart file to wrap and launch the widget
-          cat <<EOF > lib/main.dart
-          import 'package:flutter/material.dart';
+            -H "Authorization: Bearer ${SUPABASE_KEY}")
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "::error::Supabase request failed with HTTP ${HTTP_STATUS}"
+            exit 1
+          fi
+
+          # Extract the dart_code field
+          jq -r '.[0].dart_code // empty' response.json > lib/widget.dart
+
+          # Validate: file must exist and not be empty / literal "null"
+          if [ ! -s lib/widget.dart ]; then
+            echo "::error::No dart_code returned for asset_id '${ASSET_ID}'. Check the ID is correct and the row exists."
+            exit 1
+          fi
+
+      # ─────────────────────────────────────────────
+      # STEP 4 — Detect the main widget class name
+      #   Looks specifically for StatelessWidget or
+      #   StatefulWidget subclasses to be precise.
+      #   Falls back to any 'class X extends' if none
+      #   found, then errors out if still empty.
+      # ─────────────────────────────────────────────
+      - name: Detect widget class name
+        run: |
+          # Primary: find a StatelessWidget or StatefulWidget subclass
+          CLASS_NAME=$(grep -m 1 -oE \
+            'class [A-Za-z0-9_]+ extends (Stateless|Stateful)Widget' \
+            lib/widget.dart | awk '{print $2}')
+
+          # Fallback: any top-level class (e.g. custom RenderObject widgets)
+          if [ -z "$CLASS_NAME" ]; then
+            CLASS_NAME=$(grep -m 1 -oE 'class [A-Za-z0-9_]+ extends' \
+              lib/widget.dart | awk '{print $2}')
+          fi
+
+          if [ -z "$CLASS_NAME" ]; then
+            echo "::error::Could not detect a widget class in widget.dart. Make sure your widget extends StatelessWidget or StatefulWidget."
+            exit 1
+          fi
+
+          echo "Detected widget class: ${CLASS_NAME}"
+          echo "CLASS_NAME=${CLASS_NAME}" >> "$GITHUB_ENV"
+
+      # ─────────────────────────────────────────────
+      # STEP 5 — Inject additional pub packages
+      #   Parses 'package:' imports from the widget
+      #   that aren't already in pubspec.yaml and
+      #   stages them for dynamic addition after
+      #   Flutter is set up.
+      #   (Actual `flutter pub add` runs in step 8.)
+      # ─────────────────────────────────────────────
+      - name: Detect extra package imports
+        run: |
+          # Extract all package: imports, strip flutter/* and dart:*
+          EXTRA_PACKAGES=$(grep -oE "import 'package:[a-zA-Z0-9_]+/" lib/widget.dart \
+            | sed "s|import 'package:||;s|/||" \
+            | sort -u \
+            | grep -vE '^(flutter|flutter_test|cupertino_icons)$' || true)
+
+          # Persist to a temp file so the install step can read it
+          echo "$EXTRA_PACKAGES" > /tmp/extra_packages.txt
+          if [ -n "$EXTRA_PACKAGES" ]; then
+            echo "Extra packages to install: $(cat /tmp/extra_packages.txt | tr '\n' ' ')"
+          else
+            echo "No extra packages detected."
+          fi
+
+      # ─────────────────────────────────────────────
+      # STEP 6 — Generate main.dart
+      #   Written WITHOUT indentation inside the
+      #   heredoc so the Dart code has no stray
+      #   leading whitespace.
+      #   'const' is intentionally omitted from the
+      #   widget call to support non-const constructors.
+      # ─────────────────────────────────────────────
+      - name: Generate main.dart
+        run: |
+          # Write directly — no heredoc indentation issue
+          python3 - <<PYEOF
+          import os
+
+          class_name = os.environ["CLASS_NAME"]
+
+          dart_code = f"""import 'package:flutter/material.dart';
           import 'widget.dart';
 
-          void main() {
-            runApp(MaterialApp(
-              debugShowCheckedModeBanner: false,
-              theme: ThemeData(useMaterial3: true),
-              home: const Scaffold(
-                backgroundColor: Colors.black,
-                body: SafeArea(
-                  child: ${CLASS_NAME}(),
+          void main() {{
+            runApp(
+              MaterialApp(
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(useMaterial3: true),
+                home: Scaffold(
+                  backgroundColor: Colors.black,
+                  body: SafeArea(
+                    child: {class_name}(),
+                  ),
                 ),
               ),
-            ));
-          }
-          EOF
+            );
+          }}
+          """
+
+          # De-indent: remove the leading spaces added by the Python heredoc
+          import textwrap
+          dart_code = textwrap.dedent(dart_code)
+
+          with open("lib/main.dart", "w") as f:
+              f.write(dart_code)
+
+          print("lib/main.dart written successfully.")
+          print("--- Contents ---")
+          print(dart_code)
+          PYEOF
+
+      # ─────────────────────────────────────────────
+      # STEP 7 — Setup Flutter (stable, with cache)
+      # ─────────────────────────────────────────────
+      - name: Cache pub dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: ${{ runner.os }}-pub-${{ hashFiles('pubspec.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pub-
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          cache: true
 
-      - name: Install Dependencies
+      # ─────────────────────────────────────────────
+      # STEP 8 — Install dependencies
+      #   Adds any packages the widget needs that
+      #   aren't in the base pubspec.yaml.
+      # ─────────────────────────────────────────────
+      - name: Install base dependencies
         run: flutter pub get
 
-      - name: Build Flutter Web
-        # Compiles the app specifically for this asset's sub-folder URL
-        run: flutter build web --release --base-href "/appforge_preview_engine/${{ github.event.inputs.asset_id }}/"
+      - name: Install extra widget packages
+        run: |
+          while IFS= read -r pkg; do
+            if [ -n "$pkg" ]; then
+              echo "Adding package: $pkg"
+              flutter pub add "$pkg" || {
+                echo "::warning::Could not add package '$pkg'. The widget may fail to compile."
+              }
+            fi
+          done < /tmp/extra_packages.txt
 
+      # ─────────────────────────────────────────────
+      # STEP 9 — Analyze Dart code before building
+      #   Catches errors early with a clear message
+      #   instead of a cryptic compiler failure.
+      # ─────────────────────────────────────────────
+      - name: Analyze Dart code
+        run: flutter analyze lib/ || {
+          echo "::error::Dart analysis failed. The uploaded widget code has errors."
+          exit 1
+        
+
+      # ─────────────────────────────────────────────
+      # STEP 10 — Build Flutter Web
+      # ─────────────────────────────────────────────
+      - name: Build Flutter Web
+        run: |
+          flutter build web \
+            --release \
+            --base-href "/appforge_preview_engine/${ASSET_ID}/" \
+            --web-renderer canvaskit \
+            --no-tree-shake-icons
+
+      # ─────────────────────────────────────────────
+      # STEP 11 — Deploy to GitHub Pages
+      # ─────────────────────────────────────────────
       - name: Deploy to GitHub Pages
-        uses: peaceiris/actions-gh-pages@v3
+        uses: peaceiris/actions-gh-pages@v4
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          github_token: '${{ secrets.GITHUB_TOKEN }}'
           publish_dir: ./build/web
-          # Puts the compiled app in a unique folder based on its Supabase ID!
-          destination_dir: ${{ github.event.inputs.asset_id }}
+          destination_dir: ${{ env.ASSET_ID }}
+          # Keeps previously deployed previews intact
+          keep_files: true
+
+      # ─────────────────────────────────────────────
+      # STEP 12 — Cleanup sensitive intermediary files
+      #   Always runs, even if earlier steps failed.
+      # ─────────────────────────────────────────────
+      - name: Cleanup intermediate files
+        if: always()
+        run: |
+          rm -f response.json
+          rm -f /tmp/extra_packages.txt
+
+      # ─────────────────────────────────────────────
+      # STEP 13 — Print the live preview URL
+      # ─────────────────────────────────────────────
+      - name: Print preview URL
+        if: success()
+        run: |
+          REPO="${{ github.repository }}"
+          OWNER=$(echo "$REPO" | cut -d'/' -f1)
+          REPO_NAME=$(echo "$REPO" | cut -d'/' -f2)
+          echo "::notice::✅ Preview deployed to: https://${OWNER}.github.io/${REPO_NAME}/${ASSET_ID}/"
